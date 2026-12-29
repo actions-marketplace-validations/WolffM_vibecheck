@@ -9,17 +9,25 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Finding } from "../../core/types.js";
 import {
   findConfigFile,
   findSourceDirs,
   isToolAvailable,
+  noteToolUnreadable,
   runTool,
   safeParseJson,
 } from "../tool-utils.js";
+import { bundledTool, runBundledTool, versionOf } from "../bundled-tools.js";
 import {
   parseTscTextOutput,
   parseTscOutput,
@@ -32,10 +40,6 @@ import {
   type EslintOutput,
 } from "../../parsers/index.js";
 
-// ESM equivalent of __dirname
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
 /**
  * Run TypeScript type checking.
  */
@@ -44,11 +48,28 @@ export function runTsc(rootPath: string): Finding[] {
   const allFindings: Finding[] = [];
 
   try {
-    // Check main project
-    const result = spawnSync("npx", ["tsc", "--noEmit", "--pretty", "false"], {
+    // The repo's own compiler when it has one: its type errors are the ones
+    // its developers see. Else vibeCheck's pinned copy, never an npx lookup,
+    // which with no typescript installed fetches the unrelated `tsc` package.
+    const win = process.platform === "win32";
+    const ownTsc = join(rootPath, "node_modules", ".bin", win ? "tsc.cmd" : "tsc");
+    let tsc: string;
+    if (existsSync(ownTsc)) {
+      tsc = ownTsc;
+      const own = spawnSync(ownTsc, ["--version"], {
+        encoding: "utf-8",
+        shell: win,
+      });
+      console.log(
+        `  typescript ${versionOf(own.stdout ?? "") ?? "(no version)"} at ${ownTsc} (the repo's own)`,
+      );
+    } else {
+      tsc = bundledTool("typescript").path;
+    }
+    const result = spawnSync(tsc, ["--noEmit", "--pretty", "false"], {
       cwd: rootPath,
       encoding: "utf-8",
-      shell: true,
+      shell: win,
     });
 
     // tsc exits with error code when there are type errors
@@ -61,23 +82,10 @@ export function runTsc(rootPath: string): Finding[] {
     const testFixturesConfig = join(testFixturesDir, "tsconfig.json");
     if (existsSync(testFixturesConfig)) {
       console.log("  Also checking test-fixtures...");
-      // Run from vibeCheck action's directory (parent of src/tools/runners/) to use its TypeScript
-      const vibeCheckRoot = join(__dirname, "../../..");
-      const fixturesResult = spawnSync(
-        "npx",
-        [
-          "tsc",
-          "--project",
-          testFixturesConfig,
-          "--noEmit",
-          "--pretty",
-          "false",
-        ],
-        {
-          cwd: vibeCheckRoot,
-          encoding: "utf-8",
-          shell: true,
-        },
+      const fixturesResult = runBundledTool(
+        "typescript",
+        ["--project", testFixturesConfig, "--noEmit", "--pretty", "false"],
+        { cwd: rootPath, as: "tsc" },
       );
       const fixturesOutput = fixturesResult.stdout + fixturesResult.stderr;
       const fixturesDiagnostics = parseTscTextOutput(fixturesOutput);
@@ -122,29 +130,33 @@ export function runJscpd(rootPath: string, minTokens: number = 70): Finding[] {
       // Generated/minified files
       "**/*.min.js",
       "**/*.min.css",
+      "**/*.generated.*",
+      // Data, not code: repeated keys and records are its shape. Generated deck
+      // pools in hadoku-cardtable merged into 1,000+-occurrence findings, and
+      // vibecheck's own trends.json filed #366.
+      "**/*.json",
+      // Prose and logs, not code (planning evidence logs in hadoku-cardtable).
+      "**/*.md",
+      "**/*.txt",
       "**/vendor/**",
       // Test snapshots
       "**/__snapshots__/**",
       "**/*.snap",
     ];
 
-    // Run jscpd - we don't need the result, just the output file
-    spawnSync(
-      "npx",
+    // jscpd writes its report to a file; its result only says whether it
+    // crashed. No shell, so the patterns reach it unquoted and unexpanded.
+    runBundledTool(
+      "jscpd",
       [
-        "jscpd",
         ".",
         `--min-tokens=${minTokens}`,
         "--min-lines=5",
         "--reporters=json",
         `--output=${outputDir}`,
-        `--ignore="${ignorePatterns.join(",")}"`,
+        `--ignore=${ignorePatterns.join(",")}`,
       ],
-      {
-        cwd: rootPath,
-        encoding: "utf-8",
-        shell: true,
-      },
+      { cwd: rootPath },
     );
 
     if (existsSync(outputPath)) {
@@ -161,6 +173,29 @@ export function runJscpd(rootPath: string, minTokens: number = 70): Finding[] {
 }
 
 /**
+ * The rule set used when a repo has no dependency-cruiser config of its own.
+ *
+ * `--no-config --validate true`, used until 2026-12-02, validates against an
+ * EMPTY rule set: it never reported a cycle in any repo. It also followed
+ * imports into node_modules, which ran Node out of heap on hadoku-cardtable
+ * (5,540 modules, none of them the repo's own .ts). This is the one rule the
+ * check exists for, named as issue-categories maps it, and the repo's own
+ * code only.
+ */
+const DEFAULT_DEPCRUISE_CONFIG = {
+  forbidden: [
+    {
+      name: "no-circular",
+      severity: "warn",
+      comment: "An import cycle in the repo's own code.",
+      from: {},
+      to: { circular: true },
+    },
+  ],
+  options: { doNotFollow: { path: "node_modules" } },
+};
+
+/**
  * Run dependency-cruiser for circular dependencies and architecture violations.
  */
 export function runDependencyCruiser(
@@ -170,12 +205,6 @@ export function runDependencyCruiser(
   console.log("Running dependency-cruiser...");
 
   try {
-    const { available, useNpx } = isToolAvailable("depcruise");
-    if (!available) {
-      console.log("  dependency-cruiser not installed, skipping");
-      return [];
-    }
-
     // Determine source directories to scan
     const srcDirs = findSourceDirs(rootPath, [
       "src",
@@ -201,16 +230,26 @@ export function runDependencyCruiser(
       ]);
     const args = [...srcDirs, "--output-type", "json"];
 
+    let generated: string | undefined;
     if (config) {
       args.push("--config", config);
       console.log(`  Using config: ${config}`);
     } else {
-      // Run with built-in cycle detection (no custom config needed)
-      args.push("--no-config", "--validate", "true");
-      console.log("  Running with built-in cycle detection (no config file)");
+      generated = mkdtempSync(join(tmpdir(), "vibecheck-depcruise-"));
+      const file = join(generated, "no-circular.json");
+      writeFileSync(file, JSON.stringify(DEFAULT_DEPCRUISE_CONFIG));
+      args.push("--config", file);
+      console.log(
+        "  Running with vibeCheck's no-circular rule (no config file)",
+      );
     }
 
-    const result = runTool("depcruise", args, { cwd: rootPath, useNpx });
+    let result;
+    try {
+      result = runBundledTool("dependency-cruiser", args, { cwd: rootPath });
+    } finally {
+      if (generated) rmSync(generated, { recursive: true, force: true });
+    }
 
     // dependency-cruiser outputs JSON to stdout even with violations
     const output = result.stdout || "";
@@ -219,11 +258,18 @@ export function runDependencyCruiser(
       const findings = parseDepcruiseOutput(parsed);
       console.log(`  Found ${findings.length} findings`);
       return findings;
-    } else if (result.stderr) {
-      console.log(`  stderr: ${result.stderr.substring(0, 200)}`);
     }
+    noteToolUnreadable(
+      "dependency-cruiser",
+      result,
+      output.trim() ? "output is not JSON" : "no output",
+    );
   } catch (error) {
-    console.warn("dependency-cruiser failed:", error);
+    noteToolUnreadable(
+      "dependency-cruiser",
+      undefined,
+      `threw: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 
   return [];
@@ -236,24 +282,6 @@ export function runKnip(rootPath: string, configPath?: string): Finding[] {
   console.log("Running knip...");
 
   try {
-    // Check if this project has knip installed locally (check package.json)
-    const packageJsonPath = join(rootPath, "package.json");
-    let hasLocalKnip = false;
-
-    if (existsSync(packageJsonPath)) {
-      try {
-        const packageJson = JSON.parse(readFileSync(packageJsonPath, "utf-8"));
-        const allDeps = {
-          ...packageJson.dependencies,
-          ...packageJson.devDependencies,
-        };
-        hasLocalKnip = "knip" in allDeps;
-      } catch {
-        // Ignore parse errors
-      }
-    }
-
-
     const args = ["--reporter", "json"];
 
     // Check for config file (optional)
@@ -274,54 +302,30 @@ export function runKnip(rootPath: string, configPath?: string): Finding[] {
       console.log("  Running with auto-detection (no config file)");
     }
 
-    // Use pnpm exec if knip is a local dependency (handles pnpm's module resolution)
-    // Otherwise fall back to npx which works for npm/yarn or when knip is not local
-    let result;
-    if (hasLocalKnip) {
-      // Check if pnpm is available (pnpm-lock.yaml exists)
-      const hasPnpm = existsSync(join(rootPath, "pnpm-lock.yaml"));
-      if (hasPnpm) {
-        // Set NODE_PATH to ensure knip can resolve modules from the target repo
-        const nodeModulesPath = join(rootPath, "node_modules");
-        const env = {
-          ...process.env,
-          NODE_PATH: nodeModulesPath,
-        };
-        result = spawnSync("pnpm", ["exec", "knip", ...args], {
-          cwd: rootPath,
-          encoding: "utf-8",
-          shell: true,
-          env,
-        });
-      } else {
-        result = runTool("knip", args, { cwd: rootPath, useNpx: true });
-      }
-    } else {
-      result = runTool("knip", args, { cwd: rootPath, useNpx: true });
-    }
+    const result = runBundledTool("knip", args, { cwd: rootPath });
 
     // knip outputs JSON to stdout, exits with code 1 if issues found
     const output = result.stdout || "";
-    const stderr = result.stderr || "";
-
-    // Log error if knip crashed (exit code 2)
-    if (result.status === 2) {
-      console.log(`  knip error: ${stderr.substring(0, 200)}`);
-    }
 
     const parsed = safeParseJson<KnipOutput>(output);
     if (parsed) {
       const findings = parseKnipOutput(parsed);
       console.log(`  Found ${findings.length} findings`);
       return findings;
-    } else if (stderr && !stderr.includes("Error loading")) {
-      // Only log stderr if it's not the known ESLint loading issue
-      console.log(`  stderr: ${stderr.substring(0, 200)}`);
-    } else if (!output.trim()) {
-      console.log("  Warning: knip returned empty output");
     }
+    // knip prints a JSON report even when it finds nothing, so anything else
+    // is a run that did not happen.
+    noteToolUnreadable(
+      "knip",
+      result,
+      output.trim() ? "output is not JSON" : "no output",
+    );
   } catch (error) {
-    console.warn("knip failed:", error);
+    noteToolUnreadable(
+      "knip",
+      undefined,
+      `threw: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 
   return [];
@@ -372,7 +376,8 @@ export function runEslint(rootPath: string): Finding[] {
     // Run ESLint with JSON output
     const args = [
       ...srcDirs,
-      "--format", "json",
+      "--format",
+      "json",
       "--no-error-on-unmatched-pattern",
     ];
 
@@ -398,7 +403,8 @@ export function runEslint(rootPath: string): Finding[] {
 
     // Modern ESLint configs (eslint.config.mjs) require local dependencies to be installed
     // because they import packages like @eslint/js and typescript-eslint
-    const isModernConfig = configFile.endsWith(".mjs") || configFile.endsWith("eslint.config.js");
+    const isModernConfig =
+      configFile.endsWith(".mjs") || configFile.endsWith("eslint.config.js");
 
     if (hasLocalEslint && hasNodeModules) {
       // Use pnpm exec for pnpm projects to properly resolve local dependencies
@@ -416,7 +422,9 @@ export function runEslint(rootPath: string): Finding[] {
       }
     } else if (isModernConfig && !hasNodeModules) {
       // Modern configs require imports - skip if dependencies not installed
-      console.log("  Skipping: modern ESLint config requires installed dependencies");
+      console.log(
+        "  Skipping: modern ESLint config requires installed dependencies",
+      );
       console.log("  Install node_modules to enable ESLint analysis");
       return [];
     } else {
@@ -439,7 +447,11 @@ export function runEslint(rootPath: string): Finding[] {
       if (result.stderr) {
         console.log(`  stderr: ${result.stderr.substring(0, 500)}`);
       }
-      if (result.status !== null && result.status !== 0 && result.status !== 1) {
+      if (
+        result.status !== null &&
+        result.status !== 0 &&
+        result.status !== 1
+      ) {
         console.log(`  Exit code: ${result.status}`);
       }
       return [];

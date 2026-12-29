@@ -15,8 +15,9 @@ import type {
   ToolResult,
   VibeCopConfig,
 } from "../core/types.js";
+import { excludePrefixes } from "../audit/config.js";
 import { shouldRunTool } from "../core/config-loader.js";
-import { shouldExcludePath } from "./tool-utils.js";
+import { noteToolUnreadable, shouldExcludePath, toolsWithoutResultsThisRun } from "./tool-utils.js";
 import {
   runTrunk,
   runTsc,
@@ -35,6 +36,7 @@ import {
   runClippy,
   runCargoAudit,
   runCargoDeny,
+  trunkTaskFailuresThisRun,
 } from "./tool-runners.js";
 
 // ============================================================================
@@ -429,29 +431,15 @@ export function executeTools(
     console.log(`  ${icon} ${result.name}: ${statusStr}`);
   }
 
-  // Filter out findings from excluded directories (e.g., .trunk, node_modules)
+  // Filter out findings from excluded directories (.trunk, node_modules, ...)
+  // and from the repo's own audit.exclude prefixes (vendored trees, #659).
+  const repoExcludes = excludePrefixes(config.audit);
+  const isExcluded = (path: string) => shouldExcludePath(path, repoExcludes);
   const filteredFindings = allFindings.filter((finding) => {
-    // Check if ANY location is in an excluded path
-    const allLocationsExcluded = finding.locations.every((loc) =>
-      shouldExcludePath(loc.path)
-    );
-    
-    if (allLocationsExcluded && finding.locations.length > 0) {
-      return false; // Exclude this finding
-    }
-    
-    // For findings with mixed locations, filter out excluded locations
-    if (finding.locations.some((loc) => shouldExcludePath(loc.path))) {
-      finding.locations = finding.locations.filter(
-        (loc) => !shouldExcludePath(loc.path)
-      );
-      // If no locations remain, exclude the finding
-      if (finding.locations.length === 0) {
-        return false;
-      }
-    }
-    
-    return true;
+    if (finding.locations.length === 0) return true;
+    // A finding with some excluded locations keeps the others.
+    finding.locations = finding.locations.filter((loc) => !isExcluded(loc.path));
+    return finding.locations.length > 0;
   });
 
   const excludedCount = allFindings.length - filteredFindings.length;
@@ -459,10 +447,65 @@ export function executeTools(
     console.log(`\n  (Filtered ${excludedCount} findings from excluded directories)`);
   }
 
-  console.log(`\nTotal raw findings: ${filteredFindings.length}\n`);
-  
+  const direct = lintersReadDirectly(tools, toolResults);
+  settleTrunkFailures(direct);
+  const findings = dropTrunkCopies(filteredFindings, direct);
+  console.log(`\nTotal raw findings: ${findings.length}\n`);
+
   return {
-    findings: filteredFindings,
+    findings,
     toolResults,
   };
+}
+
+/**
+ * The trunk linters (ruff, bandit, mypy) vibeCheck also ran itself this scan
+ * and got a readable report from.
+ */
+function lintersReadDirectly(tools: ToolDefinition[], toolResults: ToolResult[]): Set<string> {
+  const missing = toolsWithoutResultsThisRun();
+  return new Set(
+    tools
+      .filter((t) => TOOL_TO_TRUNK_LINTER[t.name])
+      .filter((t) => toolResults.some((r) => r.name === t.displayName && r.status === "success"))
+      .filter((t) => !missing.has(t.name))
+      .map((t) => TOOL_TO_TRUNK_LINTER[t.name]),
+  );
+}
+
+/**
+ * A linter that failed under trunk is missing findings (a warning, and its
+ * open issues stay open), unless vibeCheck ran it itself and read it: then
+ * its findings are all here, and trunk's failure is only logged. On claw-1
+ * trunk's bandit fails on every scan of hadoku-housemodel while vibeCheck's
+ * own bandit reads 1786 findings.
+ */
+function settleTrunkFailures(direct: Set<string>): void {
+  for (const [linter, why] of trunkTaskFailuresThisRun()) {
+    if (direct.has(linter)) {
+      console.log(`  (${why}; vibeCheck's own ${linter} run stands)`);
+    } else {
+      noteToolUnreadable(linter, undefined, why);
+    }
+  }
+}
+
+/**
+ * A linter vibeCheck ran itself and read is the one source for its findings:
+ * trunk's copy of them goes. The two copies share a fingerprint but not a
+ * rating. Trunk's JSON drops bandit's own severity and confidence, so trunk's
+ * bandit B608 came out medium/medium where bandit says high/low. And trunk
+ * does not run bandit on every runner. On 2026-12-04 three hadoku-housemodel
+ * scans of one commit filed, closed and refiled 20 issues as trunk's copy came
+ * and went (claw-2, claw-1, hokon). Trunk's copy stays when the direct run
+ * gave no readable report.
+ */
+function dropTrunkCopies(findings: Finding[], direct: Set<string>): Finding[] {
+  const kept = findings.filter((f) => !(f.labels.includes("via:trunk") && direct.has(f.tool)));
+  if (kept.length < findings.length) {
+    console.log(
+      `  (Dropped ${findings.length - kept.length} trunk findings from ${[...direct].join(", ")}: vibeCheck ran ${direct.size === 1 ? "it" : "them"} directly)`,
+    );
+  }
+  return kept;
 }

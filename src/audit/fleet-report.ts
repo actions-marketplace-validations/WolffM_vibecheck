@@ -22,7 +22,7 @@ import {
   type VerdictEvent,
 } from "./ledger.js";
 
-export interface FleetClaim {
+interface FleetClaim {
   repo: string;
   fingerprint: string;
   lane: string;
@@ -43,7 +43,7 @@ export interface FleetReport {
 }
 
 /** Checkouts under `dir` that carry a vibeCompact ledger. */
-export function findLedgerRepos(dir: string): string[] {
+function findLedgerRepos(dir: string): string[] {
   let entries: string[];
   try {
     entries = readdirSync(dir);

@@ -1,0 +1,69 @@
+# A real vibeCheck scan of this repo, run on ONE runner chosen by the
+# dispatcher, as the job proof for a runner capability: a node earns the
+# `avx2` label only by finishing this scan.
+#
+# Why a scan and not a CPU-flag check: on 2026-12-02 knip 6.50.0's native
+# parser (oxc-parser 0.160.0) died with "Illegal instruction" on the two
+# runners without AVX2, and vibeCheck reported "0 findings". The proof is the
+# work the label routes.
+#
+# The evidence is a line the last step prints only when the scan finished
+# (a crashed tool fails the action first) AND knip's report reached the
+# results: "avx2 proof: knip reported N findings", N > 0.
+#
+# The knip that runs is the action's own pin (package.json), the one every
+# fleet scan runs, whatever the scanned repo declares. On 2026-12-02 the
+# first version of this proof passed on claw-5 by running this repo's own
+# knip, which was then a different version (#592).
+#
+# The same scan is the job proof for `trunk-linters`. Its evidence is
+# vibeCheck's own line "Trunk linters: N ran (..., bandit, ...), 0 failed":
+# on seven claws in 2026-12 trunk's cached Python linters could not execute
+# ("execve failed: Permission denied") while every scan succeeded. This repo's
+# own trunk.yaml goes first, so `trunk init` enables what it does in a fleet
+# repo without one (bandit, black, isort, ruff, yamllint at trunk's current
+# versions), not this repo's pins. A node must also run knip (avx2) for the
+# scan to finish at all.
+#
+# No side effects: skip_issues files nothing, autofix_prs stays off, and the
+# token is read-only. Dispatch only; nothing triggers it on a push.
+name: Workload proof
+on:
+  workflow_dispatch:
+    inputs:
+      runs_on:
+        description: JSON label array for the scan job
+        required: false
+        default: '["self-hosted","hadoku-builder","avx2"]'
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: vibeCheck scan (proof)
+    # The fallback literal is the same set as the input's default: fleet-manager's
+    # label floor reads JSON array literals in `runs-on`, never input defaults.
+    runs-on: ${{ inputs.runs_on != '' && fromJSON(inputs.runs_on) || fromJSON('["self-hosted","hadoku-builder","avx2"]') }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Drop this repo's own trunk config, so trunk init runs as in a fleet repo
+        run: rm -rf .trunk
+
+      # The action as every scan uses it, from its own checkout.
+      - name: Run vibeCheck
+        uses: WolffM/vibecheck@main
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          skip_issues: "true"
+          severity_threshold: info
+          confidence_threshold: medium
+
+      - name: Evidence - knip's report reached the results
+        run: |
+          n=$(jq '[.findings[] | select(.tool == "knip")] | length' .vibecheck-output/results.llm.json)
+          echo "avx2 proof: knip reported $n findings"
+          test "$n" -gt 0

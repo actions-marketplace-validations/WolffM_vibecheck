@@ -467,6 +467,10 @@ interface TrunkIssue {
 
 export interface TrunkOutput {
   issues: TrunkIssue[];
+  /** A linter run that failed: `name` is the linter, `message` its file. */
+  taskFailures?: { name: string; message: string; detailPath?: string }[];
+  /** Each linter run trunk carried out; a failed one may be missing here. */
+  lintActions?: { linter: string }[];
 }
 
 /**
@@ -514,10 +518,19 @@ function mapTrunkSeverity(level: string, linter?: string, ruleId?: string): Find
 }
 
 /** Map Trunk linter to confidence */
+/**
+ * osv-scanner is an exact match of a resolved lockfile version against a
+ * published advisory, the same evidence cargo-audit's RustSec findings carry
+ * (mapCargoAuditConfidence: high). At `medium` it tied with every lint finding
+ * of the same severity, and the path tiebreak filed `.github/workflows/*`
+ * first: hadoku_site's 2026-12-06 scan found 17 osv findings and filed none,
+ * because 25 workflow and duplicate-code issues filled max_new_per_run before
+ * `pnpm-lock.yaml` sorted (hadoku_site#733).
+ */
+const HIGH_CONFIDENCE_TRUNK_LINTERS = ["tsc", "typescript", "osv-scanner"];
+
 function mapTrunkConfidence(linter: string): Finding["confidence"] {
-  return ["tsc", "typescript"].includes(linter.toLowerCase())
-    ? "high"
-    : "medium";
+  return HIGH_CONFIDENCE_TRUNK_LINTERS.includes(linter.toLowerCase()) ? "high" : "medium";
 }
 
 /**

@@ -15,7 +15,7 @@ import { runScc, type SccResult } from "../runners/scc.js";
  * constants, §10.1 taxonomy: declared now, field-revisited with M1 data).
  * >1 = verbose language, boundaries loosen; <1 = terse, boundaries tighten.
  */
-export const SIZE_LANGUAGE_MULTIPLIERS: Record<string, number> = {
+const SIZE_LANGUAGE_MULTIPLIERS: Record<string, number> = {
   Java: 1.3,
   "C#": 1.3,
   "C++": 1.2,
@@ -51,13 +51,13 @@ const DATA_LANGUAGES = new Set([
   "Jupyter",
 ]);
 
-export function isDataLanguage(language: string): boolean {
+function isDataLanguage(language: string): boolean {
   return DATA_LANGUAGES.has(language);
 }
 
-export type SizeTier = 0 | 1 | 2 | 3;
+type SizeTier = 0 | 1 | 2 | 3;
 
-export interface SizeLaneEntry {
+interface SizeLaneEntry {
   path: string;
   language: string;
   /** Logic lines: scc code lines, minus docstring extents for Python. */

@@ -31,6 +31,7 @@ import {
   parseConfidenceThreshold,
 } from "./config-loader.js";
 import { getToolsToRun, executeTools } from "../tools/tool-registry.js";
+import { crashedToolsThisRun } from "../tools/tool-utils.js";
 import type {
   Cadence,
   Confidence,
@@ -254,6 +255,17 @@ export async function analyze(
     }
   } else {
     console.log("Step 6: Skipping GitHub issues (disabled or no token)");
+  }
+
+  // Everything else is filed and written; a crashed tool still fails the run.
+  // Checked before "Analysis Complete", which fleet-manager's job proof for
+  // the avx2 label reads as "every tool ran".
+  const crashed = crashedToolsThisRun();
+  if (crashed.size > 0) {
+    throw new Error(
+      `${crashed.size} tool(s) crashed, so this scan is incomplete: ` +
+        [...crashed].map(([tool, why]) => `${tool} (${why})`).join(", "),
+    );
   }
 
   console.log("");

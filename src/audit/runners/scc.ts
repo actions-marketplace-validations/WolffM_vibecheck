@@ -9,10 +9,7 @@
 import { spawnSync } from "node:child_process";
 import { describeRunFailure } from "./run-failure.js";
 
-/** Version the action installs; local runs accept any scc >= 3. */
-export const SCC_PINNED_VERSION = "3.7.0";
-
-export interface SccFileMetrics {
+interface SccFileMetrics {
   path: string;
   language: string;
   codeLines: number;

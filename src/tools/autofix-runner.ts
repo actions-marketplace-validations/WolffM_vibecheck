@@ -22,7 +22,7 @@ import { MAX_OUTPUT_BUFFER } from "../utils/shared.js";
 // Types
 // ============================================================================
 
-export interface AutofixResult {
+interface AutofixResult {
   /** Tool name */
   tool: string;
   /** Files that were passed to the fix command */
@@ -58,7 +58,7 @@ export interface AutofixSummary {
  * Group findings by tool for a specific autofix level.
  * Returns a map of tool -> file paths.
  */
-export function groupAutofixFindings(
+function groupAutofixFindings(
   findings: Finding[],
   level: "safe" | "requires_review",
 ): Map<string, Set<string>> {

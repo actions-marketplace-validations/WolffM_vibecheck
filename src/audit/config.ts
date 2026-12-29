@@ -7,11 +7,11 @@
 
 import type { AuditConfig } from "../core/types.js";
 
-export interface ResolvedLaneConfig {
+interface ResolvedLaneConfig {
   enabled: boolean;
 }
 
-export interface ResolvedDuplicationLaneConfig extends ResolvedLaneConfig {
+interface ResolvedDuplicationLaneConfig extends ResolvedLaneConfig {
   minLines: number;
 }
 
@@ -26,6 +26,8 @@ export interface ResolvedAuditConfig {
   exclude: string[];
   /** JS/TS project roots for knip/type-coverage; [] = auto-discover. */
   jsRoots: string[];
+  /** Repo-declared entry-point globs (convention-loaded code). */
+  entryPoints: string[];
   /** Findings-PR lifecycle: "episodic" opens a batch PR only when new
    * findings fired since the last acknowledged (closed) one; "never"
    * delivers via the data branch and living issue only. */
@@ -48,6 +50,7 @@ export const DEFAULT_AUDIT_CONFIG: ResolvedAuditConfig = {
   sizeTiers: [500, 1000, 2000],
   exclude: [],
   jsRoots: [],
+  entryPoints: [],
   dataPr: "episodic",
   lanes: {
     size: { enabled: true },
@@ -76,6 +79,16 @@ function resolveSizeTiers(
   return [tiers[0], tiers[1], tiers[2]];
 }
 
+/**
+ * The repo's `audit.exclude` entries as normalized path prefixes. The audit
+ * lanes and the scanners that file vibeCheck issues both drop paths under them.
+ */
+export function excludePrefixes(raw?: AuditConfig): string[] {
+  return (raw?.exclude ?? []).map((p) =>
+    p.replace(/\\/g, "/").replace(/^\.?\//, "").replace(/\/+$/, ""),
+  );
+}
+
 export function resolveAuditConfig(raw?: AuditConfig): ResolvedAuditConfig {
   const d = DEFAULT_AUDIT_CONFIG;
   return {
@@ -84,11 +97,12 @@ export function resolveAuditConfig(raw?: AuditConfig): ResolvedAuditConfig {
     reportChannel: raw?.report_channel ?? d.reportChannel,
     maxReportItems: raw?.max_report_items ?? d.maxReportItems,
     sizeTiers: resolveSizeTiers(raw?.size_tiers),
-    exclude: (raw?.exclude ?? []).map((p) =>
-      p.replace(/\\/g, "/").replace(/^\.?\//, "").replace(/\/+$/, ""),
-    ),
+    exclude: excludePrefixes(raw),
     jsRoots: (raw?.js_roots ?? []).map((p) =>
       p.replace(/\\/g, "/").replace(/^\.?\//, "").replace(/\/+$/, ""),
+    ),
+    entryPoints: (raw?.entry_points ?? []).map((p) =>
+      p.replace(/\\/g, "/").replace(/^\.?\//, ""),
     ),
     dataPr: raw?.data_pr === "never" ? "never" : d.dataPr,
     lanes: {

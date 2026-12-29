@@ -29,7 +29,7 @@ const CYCLE_SCORE = 0.5;
 const MINORITY_PROVIDER_SCORE = 0.7;
 
 /** Curated category table — capped at 10 by design. */
-export const CONSISTENCY_CATEGORIES: Record<string, string[]> = {
+const CONSISTENCY_CATEGORIES: Record<string, string[]> = {
   "http-client": ["axios", "got", "node-fetch", "superagent", "ky", "undici", "request"],
   dates: ["moment", "dayjs", "date-fns", "luxon"],
   logging: ["winston", "pino", "bunyan", "log4js", "loglevel"],
@@ -158,7 +158,7 @@ function packageOf(path: string, packageDirs: string[]): string {
   return best;
 }
 
-export interface CategoryFinding {
+interface CategoryFinding {
   category: string;
   packageDir: string;
   /** provider → import-site count within the package. */
@@ -166,7 +166,7 @@ export interface CategoryFinding {
   majority: string;
 }
 
-export interface ConsistencyLaneEntry {
+interface ConsistencyLaneEntry {
   path: string;
   applicable: true;
   copyArtifactOf?: string;

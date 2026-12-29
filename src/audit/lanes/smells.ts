@@ -13,11 +13,11 @@ import { runTypeCoverage, type TypeCoverageResult } from "../runners/type-covera
  * Density scale (hand-set, §10.1 threshold constant): one `any` per ten
  * code lines scores 1.0.
  */
-export const ANY_DENSITY_SCALE = 10;
+const ANY_DENSITY_SCALE = 10;
 
 const TS_EXTENSIONS = /\.(ts|tsx|mts|cts)$/;
 
-export interface SmellsLaneEntry {
+interface SmellsLaneEntry {
   path: string;
   applicable: true;
   anyCount: number;
@@ -41,13 +41,15 @@ export function buildSmellsLane(
 ): SmellsLaneResult {
   const disclosures = [
     "smells lane currently carries type-coverage only; the ast-grep rulepack is M2 backlog",
+    ...(typeCoverage.disclosures ?? []),
   ];
   if (!typeCoverage.available) {
     return {
       lane: "smells",
       available: false,
       disclosures: [
-        "type-coverage unavailable (no tsconfig.json at any JS project root, or typescript not resolvable) — smells lane skipped",
+        "type-coverage unavailable (no tsconfig.json at any JS project root, dependencies not installed, or typescript not resolvable) — smells lane skipped",
+        ...(typeCoverage.disclosures ?? []),
       ],
       typedPercent: null,
       entries: [],

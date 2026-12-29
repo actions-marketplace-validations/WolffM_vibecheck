@@ -18,6 +18,12 @@ export interface ToolRunOptions {
   shell?: boolean;
   maxBuffer?: number;
   encoding?: BufferEncoding;
+  /**
+   * The tool's name on its findings and issue labels, when it differs from
+   * the command (`depcruise` files as `dependency-cruiser`). A crash is
+   * recorded under it, or that tool's open issues would close as resolved.
+   */
+  tool?: string;
 }
 
 export interface ToolAvailability {
@@ -30,7 +36,30 @@ export interface ToolAvailability {
 // ============================================================================
 
 /**
- * Check if a tool is available (try direct command, then npx fallback).
+ * The line of `--version` output that carries the version. Not simply the
+ * first: pmd opens with an ASCII-art banner.
+ */
+function versionLine(result: SpawnSyncReturns<string>): string {
+  const lines = `${result.stdout ?? ""}\n${result.stderr ?? ""}`
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return lines.find((l) => /\d+\.\d+/.test(l)) ?? lines[0] ?? "(no version)";
+}
+
+const namedTools = new Set<string>();
+
+/** Log a tool's version and where it came from, once per scan (#592). */
+function nameTool(command: string, version: string, where: string): void {
+  if (namedTools.has(command)) return;
+  namedTools.add(command);
+  console.log(`  ${command}: ${version} (${where})`);
+}
+
+/**
+ * Check if a tool is available (try direct command, then npx fallback), and
+ * log the version that will run and where it came from. Before #592 no scan
+ * log named any tool's version or path.
  */
 export function isToolAvailable(
   command: string,
@@ -44,6 +73,12 @@ export function isToolAvailable(
   });
 
   if (!directCheck.error && directCheck.status === 0) {
+    const path = spawnSync(
+      process.platform === "win32" ? "where" : "command",
+      process.platform === "win32" ? [command] : ["-v", command],
+      { encoding: "utf-8", shell: true, stdio: "pipe" },
+    ).stdout?.split(/\r?\n/)[0]?.trim();
+    nameTool(command, versionLine(directCheck), `at ${path || "PATH"}`);
     return { available: true, useNpx: false };
   }
 
@@ -56,6 +91,7 @@ export function isToolAvailable(
     });
 
     if (!npxCheck.error && npxCheck.status === 0) {
+      nameTool(command, versionLine(npxCheck), "via npx");
       return { available: true, useNpx: true };
     }
   }
@@ -66,6 +102,76 @@ export function isToolAvailable(
 // ============================================================================
 // Tool Execution
 // ============================================================================
+
+/**
+ * Tools whose process crashed this run, by name, with why. Every runner turns
+ * its own errors into "0 findings", which reads exactly like a clean result:
+ * on 2026-12-02 knip died with "Illegal instruction" on claw-5 and claw-10 and
+ * vibeCheck logged "Found 0 findings", and a scan like that would have closed
+ * every open dead-code issue as resolved.
+ */
+const crashedTools = new Map<string, string>();
+
+const CRASH_TEXT =
+  /Illegal instruction|Segmentation fault|Bus error|core dumped/;
+
+/** Record `tool` as crashed when its process died on a signal. */
+export function noteToolCrash(
+  tool: string,
+  result: SpawnSyncReturns<string>,
+): void {
+  const status = result.status ?? 0;
+  const stderr = result.stderr ?? "";
+  const text = CRASH_TEXT.exec(stderr)?.[0];
+  if (!result.signal && status < 128 && !text) return;
+  const why = [
+    result.signal ? `killed by ${result.signal}` : `exited ${status}`,
+    text,
+  ]
+    .filter(Boolean)
+    .join(": ");
+  crashedTools.set(tool.toLowerCase(), why);
+  console.error(
+    `::error::${tool} crashed (${why}) on ${process.env.RUNNER_NAME ?? "this machine"}; its findings are missing from this run and its open issues stay open.`,
+  );
+}
+
+export function crashedToolsThisRun(): ReadonlyMap<string, string> {
+  return crashedTools;
+}
+
+/**
+ * Tools that ran but gave nothing to read: output that is not the report they
+ * print. On 2026-12-02 hadoku-cardtable's knip ran on an AVX2 runner and
+ * vibeCheck logged "Found 0 findings" with no other line, while the same knip
+ * on a fresh checkout printed a JSON report with findings. Like a crash, that
+ * proves nothing resolved. Unlike a crash it does not fail the scan yet: it
+ * warns until we know how often it happens.
+ */
+const unreadableTools = new Map<string, string>();
+
+/** Record that `tool` produced no report this run, and print what it did produce. */
+export function noteToolUnreadable(
+  tool: string,
+  result: SpawnSyncReturns<string> | undefined,
+  why: string,
+): void {
+  if (crashedTools.has(tool.toLowerCase())) return;
+  unreadableTools.set(tool.toLowerCase(), why);
+  const head = (s: string | undefined) =>
+    JSON.stringify((s ?? "").trim().slice(0, 300));
+  console.warn(
+    `::warning::${tool} gave no readable report (${why}) on ${process.env.RUNNER_NAME ?? "this machine"}; its findings are missing from this run and its open issues stay open.` +
+      (result
+        ? ` status=${result.status} signal=${result.signal} error=${result.error?.message ?? "none"} stderr=${head(result.stderr)} stdout=${head(result.stdout)}`
+        : ""),
+  );
+}
+
+/** Every tool whose findings are missing this run (crashed or unreadable), with why. */
+export function toolsWithoutResultsThisRun(): ReadonlyMap<string, string> {
+  return new Map([...unreadableTools, ...crashedTools]);
+}
 
 /**
  * Run a tool command with automatic npx fallback.
@@ -81,6 +187,7 @@ export function runTool(
     maxBuffer = 50 * 1024 * 1024,
     encoding = "utf-8",
     useNpx = false,
+    tool,
   } = options;
 
   const spawnOptions = {
@@ -91,17 +198,25 @@ export function runTool(
   };
 
   if (useNpx) {
-    return spawnSync("npx", [command, ...args], spawnOptions);
+    const viaNpx = spawnSync("npx", [command, ...args], spawnOptions);
+    noteToolCrash(tool ?? command, viaNpx);
+    return viaNpx;
   }
 
   // Try direct command first
   const result = spawnSync(command, args, spawnOptions);
 
-  // If direct command failed, try npx
-  if (result.error || (result.status !== 0 && !result.stdout)) {
-    return spawnSync("npx", [command, ...args], spawnOptions);
+  // If the direct command is missing or failed silently, try npx. A command
+  // that CRASHED is not missing: retrying it through npx loses the crash and
+  // can fetch something else entirely.
+  const crashed = Boolean(result.signal) || (result.status ?? 0) >= 128;
+  if (!crashed && (result.error || (result.status !== 0 && !result.stdout))) {
+    const viaNpx = spawnSync("npx", [command, ...args], spawnOptions);
+    noteToolCrash(tool ?? command, viaNpx);
+    return viaNpx;
   }
 
+  noteToolCrash(tool ?? command, result);
   return result;
 }
 
@@ -129,22 +244,46 @@ export function findConfigFile(
 // Output Parsing
 // ============================================================================
 
+/** Line starts tried after the whole output fails, so a huge output stays cheap. */
+const MAX_JSON_STARTS = 20;
+
 /**
- * Safely parse JSON output, returning null on failure.
+ * Parse a tool's JSON report, or return null.
+ *
+ * A tool that loads the target's own config files can have that config print
+ * to stdout ahead of the report: on 2026-12-02 hadoku-cardtable's vitest
+ * config printed "vitest: 4 workers (31.3 GB, 12 cores)" before knip's JSON,
+ * and the whole report was read as "0 findings". So when the whole output is
+ * not JSON, the report is taken from the first line that starts one and
+ * parses to the end, and the skipped text is printed.
  */
 export function safeParseJson<T>(output: string): T | null {
-  try {
-    const trimmed = output.trim();
-    if (!trimmed) return null;
+  const trimmed = output.trim();
+  if (!trimmed) return null;
+  const whole = tryParse<T>(trimmed);
+  if (whole !== undefined) return whole;
 
-    // Check if it looks like JSON
-    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
-      return null;
+  let tries = 0;
+  for (const m of trimmed.matchAll(/\n(?=[[{])/g)) {
+    if (++tries > MAX_JSON_STARTS) break;
+    const at = m.index + 1;
+    const parsed = tryParse<T>(trimmed.slice(at));
+    if (parsed !== undefined) {
+      console.log(
+        `  (skipped non-JSON output before the report: ${JSON.stringify(trimmed.slice(0, Math.min(at, 200)).trim())})`,
+      );
+      return parsed;
     }
+  }
+  return null;
+}
 
-    return JSON.parse(trimmed) as T;
+function tryParse<T>(text: string): T | undefined {
+  if (!text.startsWith("{") && !text.startsWith("[")) return undefined;
+  try {
+    return JSON.parse(text) as T;
   } catch {
-    return null;
+    return undefined;
   }
 }
 
@@ -175,16 +314,22 @@ export const EXCLUDE_DIRS_PYTHON = [
   ".venv",
 ].join(",");
 
-/** Pre-built exclude string for Rust tools (includes target, .cargo) */
-export const EXCLUDE_DIRS_RUST = ["target", ".cargo"].join(",");
-
 /**
- * Check if a path should be excluded from analysis.
- * Returns true if the path is inside any of the common exclude directories.
+ * Check if a path should be excluded from analysis: it is inside one of the
+ * common exclude directories, or under one of the repo's `audit.exclude`
+ * prefixes (repo-relative, as `excludePrefixes` normalizes them).
  */
-export function shouldExcludePath(filePath: string): boolean {
-  const normalizedPath = filePath.replace(/\\/g, "/");
-  
+export function shouldExcludePath(filePath: string, repoExcludes: string[] = []): boolean {
+  const normalizedPath = filePath.replace(/\\/g, "/").replace(/^\.\//, "");
+
+  if (
+    repoExcludes.some(
+      (prefix) => normalizedPath === prefix || normalizedPath.startsWith(`${prefix}/`),
+    )
+  ) {
+    return true;
+  }
+
   for (const excludeDir of COMMON_EXCLUDE_DIRS) {
     // Match paths that start with the exclude dir or contain it as a segment
     if (
@@ -195,7 +340,7 @@ export function shouldExcludePath(filePath: string): boolean {
       return true;
     }
   }
-  
+
   return false;
 }
 
@@ -254,7 +399,7 @@ export function findCargoDirectories(rootPath: string): string[] {
 /**
  * Strip ANSI escape codes from output.
  */
-export function stripAnsiCodes(output: string): string {
+function stripAnsiCodes(output: string): string {
   return output.replace(/\x1B\[[0-9;]*[A-Za-z]/g, "");
 }
 

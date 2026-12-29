@@ -10,6 +10,8 @@
 import { createHash } from "node:crypto";
 import type { Finding, MergeStrategy } from "../core/types.js";
 import { DEFAULT_MERGE_STRATEGY } from "../core/types.js";
+import { isUnfiledCheck } from "../github/issue-categories.js";
+import { compareFindingsForSort } from "../scoring/hierarchy.js";
 import { groupBy } from "./shared.js";
 
 // Re-export for backwards compatibility
@@ -21,12 +23,6 @@ export type { MergeStrategy } from "../core/types.js";
  * bucket = Math.floor(startLine / BUCKET_SIZE) * BUCKET_SIZE
  */
 export const LINE_BUCKET_SIZE = 20;
-
-/**
- * Number of consecutive runs a finding must be missing
- * before auto-closing its issue (flap protection).
- */
-export const FLAP_PROTECTION_RUNS = 3;
 
 /**
  * Bucket a line number to reduce sensitivity to small changes.
@@ -45,7 +41,7 @@ export function bucketLine(line: number): number {
  * NOTE: This differs from parser-utils.normalizePath which handles CI paths
  * but does NOT lowercase (for display). This version lowercases for comparison.
  */
-export function normalizePathForFingerprint(path: string): string {
+function normalizePathForFingerprint(path: string): string {
   return path.replace(/\\/g, "/").replace(/^\.\//g, "").toLowerCase();
 }
 
@@ -320,7 +316,8 @@ function buildMergeKey(finding: Finding, strategy: MergeStrategy): string {
     }
     case "same-file-tool":
       // Group by file + tool (all findings from same tool in same file)
-      // This creates one issue per file per tool for better parallelism
+      // This creates one issue per file per tool for better parallelism.
+      // (mergeIssues splits a file's unfiled checks off; see there.)
       return `${tool}|${file}`;
     default:
       return finding.fingerprint;
@@ -416,12 +413,14 @@ function mergeFindings(
     throw new Error("Cannot merge empty findings array");
   }
 
-
   if (findings.length === 1) {
     return findings[0];
   }
 
-  const base = findings[0];
+  // The worst member rates the merged finding and names it. The first one
+  // did until 2026-12-14, so a test file's B105 (medium/medium) on line 12
+  // rated the bundle that held its B310 (high/high).
+  const base = [...findings].sort(compareFindingsForSort)[0];
 
   // Collect all unique locations
   const allLocations: Finding["locations"] = [];
@@ -646,6 +645,20 @@ export function mergeIssues(
       existing.push(finding);
     } else {
       groups.set(key, [finding]);
+    }
+  }
+
+  // A file's checks that are never filed (isUnfiledCheck) become a group of
+  // their own beside its other findings, so they neither rate nor ride along
+  // on that issue, and the file's fingerprint stays with the findings that
+  // are filed. A file with unfiled checks only keeps the file's fingerprint,
+  // so an open issue for them is closed as out of scope, not as resolved.
+  if (strategy === "same-file-tool") {
+    for (const [mergeKey, group] of [...groups.entries()]) {
+      const unfiled = group.filter((f) => isUnfiledCheck(f.tool, f.ruleId));
+      if (unfiled.length === 0 || unfiled.length === group.length) continue;
+      groups.set(mergeKey, group.filter((f) => !unfiled.includes(f)));
+      groups.set(`${mergeKey}|unfiled`, unfiled);
     }
   }
 

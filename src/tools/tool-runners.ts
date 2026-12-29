@@ -5,12 +5,21 @@
  * Re-exports language-specific runners from ./runners/ modules.
  */
 
-import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Finding } from "../core/types.js";
-import { extractJsonFromMixedOutput } from "./tool-utils.js";
-import { parseTrunkOutput } from "../parsers/index.js";
+import { writeFleetActionlintConfig } from "./actionlint-config.js";
+import {
+  extractJsonFromMixedOutput,
+  noteToolUnreadable,
+} from "./tool-utils.js";
+import {
+  alignTrunkToRepo,
+  installedPackageVersion,
+  trunkExcludeFilter,
+} from "./trunk-config.js";
+import { parseTrunkOutput, type TrunkOutput } from "../parsers/index.js";
 import { MAX_OUTPUT_BUFFER, TOOL_INIT_TIMEOUT_MS } from "../utils/shared.js";
 
 // Re-export all language-specific runners
@@ -30,6 +39,61 @@ export { runClippy, runCargoAudit, runCargoDeny } from "./runners/rust.js";
 // ============================================================================
 // Trunk Runner (kept here due to complexity and special handling)
 // ============================================================================
+
+/**
+ * Trunk reports a linter run that failed under `taskFailures`, apart from the
+ * issues, and still exits as a normal check, so vibeCheck never saw one. On
+ * 2026-12-04 trunk on hadoku-housemodel listed 27 failed eslint runs and 2
+ * failed stylelint runs; the same day a claw-1 scan there got no bandit or
+ * yamllint findings from trunk, with nothing logged to say why (trunk's
+ * bandit, black, isort and yamllint all fail there: "Error while executing").
+ * Each failure is kept here, per linter, with what trunk's detail file says
+ * went wrong; once every tool has run, executeTools decides what it costs.
+ */
+export function noteTrunkTaskFailures(output: TrunkOutput, rootPath: string): void {
+  const byLinter = new Map<string, { files: string[]; detailPath?: string }>();
+  for (const failure of output.taskFailures ?? []) {
+    const entry = byLinter.get(failure.name) ?? { files: [], detailPath: failure.detailPath };
+    entry.files.push(failure.message);
+    byLinter.set(failure.name, entry);
+  }
+  for (const [linter, { files, detailPath }] of byLinter) {
+    trunkFailures.set(
+      linter,
+      `trunk's ${linter} failed on ${files.length} run(s), first ${files[0]}: ${trunkFailureTitle(rootPath, detailPath)}`,
+    );
+  }
+}
+
+const trunkFailures = new Map<string, string>();
+
+/** Each trunk linter with a failed run this scan, with why. */
+export function trunkTaskFailuresThisRun(): ReadonlyMap<string, string> {
+  return trunkFailures;
+}
+
+/**
+ * One line naming every linter trunk ran and every one that failed. It is
+ * the evidence fleet-manager's `trunk-linters` job proof matches: on seven
+ * claws in 2026-12 trunk's bandit, black, isort and yamllint could not
+ * execute ("execve failed: Permission denied") while every scan succeeded.
+ * A linter that failed may be missing from `lintActions`, so it counts as
+ * run either way.
+ */
+export function trunkLinterSummary(output: TrunkOutput): string {
+  const failed = [...new Set((output.taskFailures ?? []).map((f) => f.name))].sort();
+  const ran = [...new Set([...(output.lintActions ?? []).map((a) => a.linter), ...failed])].sort();
+  return `  Trunk linters: ${ran.length} ran (${ran.join(", ")}), ${failed.length} failed${failed.length ? `: ${failed.join(", ")}` : ""}`;
+}
+
+/** The `title:` of a trunk failure detail file, or why there is none. */
+function trunkFailureTitle(rootPath: string, detailPath: string | undefined): string {
+  if (!detailPath) return "trunk gave no detail file";
+  const path = join(rootPath, detailPath);
+  if (!existsSync(path)) return `detail file ${detailPath} is missing`;
+  const title = /^title:\s*(.*)$/m.exec(readFileSync(path, "utf-8"));
+  return title ? title[1].trim() : `no title in ${detailPath}`;
+}
 
 /**
  * Run Trunk check and capture output.
@@ -70,20 +134,39 @@ export function runTrunk(
         const tmpDir = process.env.TRUNK_TMPDIR || "/tmp";
         const trunkBinary = `${tmpDir}/trunk-downloaded`;
         console.log(`  Downloading trunk launcher to ${trunkBinary}...`);
-        const dlResult = spawnSync("bash", ["-c", 'curl -fsSL "https://trunk.io/releases/trunk" -o "' + trunkBinary + '" && chmod u+x "' + trunkBinary + '"'], {
-          encoding: "utf-8",
-          timeout: 30000,
-        });
-        console.log(`  Download result: status=${dlResult.status}, stdout=${(dlResult.stdout || "").trim().slice(0, 100)}, stderr=${(dlResult.stderr || "").trim().slice(0, 100)}`);
+        const dlResult = spawnSync(
+          "bash",
+          [
+            "-c",
+            'curl -fsSL "https://trunk.io/releases/trunk" -o "' +
+              trunkBinary +
+              '" && chmod u+x "' +
+              trunkBinary +
+              '"',
+          ],
+          {
+            encoding: "utf-8",
+            timeout: 30000,
+          },
+        );
+        console.log(
+          `  Download result: status=${dlResult.status}, stdout=${(dlResult.stdout || "").trim().slice(0, 100)}, stderr=${(dlResult.stderr || "").trim().slice(0, 100)}`,
+        );
         if (dlResult.status === 0) {
           // The downloaded file is a launcher that downloads the real binary on first run.
           // Run it once to trigger the download.
           console.log(`  Initializing trunk (downloading real binary)...`);
-          const initResult = spawnSync("bash", ["-c", '"' + trunkBinary + '" version 2>&1'], {
-            encoding: "utf-8",
-            timeout: 120000,
-          });
-          console.log(`  Init result: status=${initResult.status}, output=${(initResult.stdout || "").trim().slice(0, 200)}`);
+          const initResult = spawnSync(
+            "bash",
+            ["-c", '"' + trunkBinary + '" version 2>&1'],
+            {
+              encoding: "utf-8",
+              timeout: 120000,
+            },
+          );
+          console.log(
+            `  Init result: status=${initResult.status}, output=${(initResult.stdout || "").trim().slice(0, 200)}`,
+          );
           if (initResult.status === 0) {
             console.log(`  Downloaded and initialized trunk`);
             trunkCmd = [trunkBinary];
@@ -142,23 +225,47 @@ export function runTrunk(
         return [];
       }
       console.log("  Trunk initialized successfully");
+      const aligned = alignTrunkToRepo(
+        readFileSync(trunkConfigPath, "utf-8"),
+        (pkg) => installedPackageVersion(rootPath, pkg),
+      );
+      if (aligned.pinned.length) {
+        writeFileSync(trunkConfigPath, aligned.yaml);
+        console.log(
+          `  Trunk linters moved to the repo's own versions: ${aligned.pinned.join(", ")}`,
+        );
+      }
     }
 
-    const trunkArgs = [...args, "--output=json", "--no-progress"];
+    const excludeFilter = trunkExcludeFilter(
+      readFileSync(trunkConfigPath, "utf-8"),
+    );
+    const trunkArgs = [
+      ...args,
+      ...(excludeFilter ? [excludeFilter] : []),
+      "--output=json",
+      "--no-progress",
+    ];
     console.log(
       `  Running: ${trunkCmd[0]} ${[...trunkCmd.slice(1), ...trunkArgs].join(" ")}`,
     );
 
-    const trunkResult = spawnSync(
-      trunkCmd[0],
-      [...trunkCmd.slice(1), ...trunkArgs],
-      {
-        cwd: rootPath,
-        encoding: "utf-8",
-        shell: true,
-        maxBuffer: MAX_OUTPUT_BUFFER,
-      },
-    );
+    const actionlint = writeFleetActionlintConfig(rootPath);
+    let trunkResult: SpawnSyncReturns<string>;
+    try {
+      trunkResult = spawnSync(
+        trunkCmd[0],
+        [...trunkCmd.slice(1), ...trunkArgs],
+        {
+          cwd: rootPath,
+          encoding: "utf-8",
+          shell: true,
+          maxBuffer: MAX_OUTPUT_BUFFER,
+        },
+      );
+    } finally {
+      actionlint.cleanup();
+    }
 
     // Trunk outputs JSON but may include ANSI codes, extract JSON portion
     const output = trunkResult.stdout || "";
@@ -180,13 +287,32 @@ export function runTrunk(
     if (jsonStr) {
       try {
         const trunkOutput = JSON.parse(jsonStr);
+        // Trunk refused the command (a bad flag, a broken config) and ran
+        // no linter: that is no report, not a clean one.
+        if (trunkOutput.user_exception) {
+          noteToolUnreadable(
+            "trunk",
+            trunkResult,
+            `trunk refused the run: ${trunkOutput.user_exception}`,
+          );
+          return [];
+        }
+        noteTrunkTaskFailures(trunkOutput, rootPath);
+        console.log(trunkLinterSummary(trunkOutput));
         // Check if issues field exists
         if (!trunkOutput.issues || trunkOutput.issues.length === 0) {
           const fileCount = trunkOutput.checkStats?.fileCount || "unknown";
           console.log(`  Trunk checked ${fileCount} files, no issues found`);
           return [];
         }
-        const findings = parseTrunkOutput(trunkOutput);
+        const findings = parseTrunkOutput(trunkOutput).filter(
+          (f) =>
+            !(
+              actionlint.labelsUnknown &&
+              f.tool === "actionlint" &&
+              f.ruleId === "runner-label"
+            ),
+        );
         console.log(`  Parsed ${findings.length} findings from trunk JSON`);
         return findings;
       } catch (e) {

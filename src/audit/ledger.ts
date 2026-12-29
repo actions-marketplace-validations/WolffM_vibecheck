@@ -32,9 +32,9 @@ import { LANE_ANCHORS } from "./scoring.js";
 /** Distinct noise-attested fingerprints per lane before the floor moves. */
 export const RATCHET_QUORUM = 3;
 /** Maximum quantized floor steps per lane. */
-export const RATCHET_CAP = 2;
+const RATCHET_CAP = 2;
 /** One quantized step, as a fraction of the lane anchor. */
-export const FLOOR_STEP_FRACTION = 0.25;
+const FLOOR_STEP_FRACTION = 0.25;
 /** Default justified-verdict age expiry (days) — refresh-and-quote. */
 export const JUSTIFIED_MAX_AGE_DAYS = 180;
 /** Default growth invalidation for justified verdicts (percent). */
@@ -168,7 +168,7 @@ export interface FixedEvent {
   threshold: number;
 }
 
-export interface FloorResetEvent {
+interface FloorResetEvent {
   id: string;
   at: string;
   kind: "floor-reset";
@@ -190,7 +190,7 @@ export interface RenameEvent {
  * acknowledgment — closure is a signal, not an accident (episodic-PR
  * redesign, hadoku_site handoff 2026-08-17).
  */
-export interface AcknowledgedEvent {
+interface AcknowledgedEvent {
   id: string;
   at: string;
   kind: "acknowledged";
@@ -286,7 +286,7 @@ export function fingerprintMatches(
  * patterns the most specific (longest non-wildcard prefix, then a named
  * lane over `*`) wins, and the latest filed breaks a tie.
  */
-export function findGoverningVerdict(
+function findGoverningVerdict(
   fold: LedgerFold,
   fingerprint: string,
 ): VerdictEvent | undefined {
@@ -343,18 +343,7 @@ export function writeUnionLedger(
   rootPath: string,
   extra: LedgerEvent[],
 ): number {
-  const events = [...readLedger(rootPath), ...extra];
-  const seen = new Set<string>();
-  const ordered = events
-    .sort((a, b) => {
-      if (a.at !== b.at) return a.at < b.at ? -1 : 1;
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-    })
-    .filter((e) => {
-      if (seen.has(e.id)) return false;
-      seen.add(e.id);
-      return true;
-    });
+  const ordered = orderAndDedupe([...readLedger(rootPath), ...extra]);
   const file = join(rootPath, LEDGER_PATH);
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(
@@ -405,6 +394,25 @@ export interface LedgerFold {
   resolvePath: (path: string) => string;
 }
 
+/**
+ * Follow a rename chain (old path → new path, possibly several hops) to its
+ * final path. A cycle stops at the last path before it repeats.
+ */
+export function followRenames(
+  renames: Map<string, string>,
+  path: string,
+): string {
+  let current = path;
+  const visited = new Set([current]);
+  while (renames.has(current)) {
+    const next = renames.get(current) as string;
+    if (visited.has(next)) break;
+    visited.add(next);
+    current = next;
+  }
+  return current;
+}
+
 function orderAndDedupe(events: LedgerEvent[]): LedgerEvent[] {
   const seen = new Set<string>();
   return [...events]
@@ -422,24 +430,14 @@ function orderAndDedupe(events: LedgerEvent[]): LedgerEvent[] {
 export function foldLedger(rawEvents: LedgerEvent[]): LedgerFold {
   const events = orderAndDedupe(rawEvents);
 
-  // Rename chains compose across events; cycles guard via visited set.
+  // Rename chains compose across events.
   const renames = new Map<string, string>();
   for (const event of events) {
     if ("kind" in event && event.kind === "rename") {
       renames.set(event.from, event.to);
     }
   }
-  const resolvePath = (path: string): string => {
-    let current = path;
-    const visited = new Set<string>([current]);
-    while (renames.has(current)) {
-      const next = renames.get(current) as string;
-      if (visited.has(next)) break;
-      visited.add(next);
-      current = next;
-    }
-    return current;
-  };
+  const resolvePath = (path: string): string => followRenames(renames, path);
   const migrate = (fingerprint: string): string => {
     const lane = laneOf(fingerprint);
     const path = pathOf(fingerprint);
@@ -532,7 +530,7 @@ export function floorsForScoring(fold: LedgerFold): Record<string, number> {
 // Verdict resolution (suppression, aging, growth invalidation)
 // ============================================================================
 
-export type VerdictStatus =
+type VerdictStatus =
   | "none"
   | "justified"
   | "justified-aging"
@@ -617,25 +615,13 @@ export function computeRenameEvents(
   trackedFiles: Set<string>,
   at: string,
 ): RenameEvent[] {
-  const follow = (path: string): string => {
-    let current = path;
-    const visited = new Set([current]);
-    while (renames.has(current)) {
-      const next = renames.get(current) as string;
-      if (visited.has(next)) break;
-      visited.add(next);
-      current = next;
-    }
-    return current;
-  };
-
   const events: RenameEvent[] = [];
   const emitted = new Set<string>();
   const fingerprints = new Set([...fold.verdicts.keys(), ...fold.firing.keys()]);
   for (const fingerprint of fingerprints) {
     const path = pathOf(fingerprint);
     if (!path || trackedFiles.has(path)) continue;
-    const target = follow(path);
+    const target = followRenames(renames, path);
     if (target === path || !trackedFiles.has(target)) continue;
     const key = `${path}|${target}`;
     if (emitted.has(key)) continue;

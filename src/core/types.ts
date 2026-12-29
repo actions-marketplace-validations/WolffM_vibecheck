@@ -111,7 +111,7 @@ interface CargoDenyConfig extends ToolConfig {
   checks?: ("advisories" | "bans" | "licenses" | "sources")[]; // Which checks to run
 }
 
-export interface ToolsConfig {
+interface ToolsConfig {
   tsc?: TscConfig;
   eslint?: EslintConfig;
   prettier?: PrettierConfig;
@@ -135,35 +135,54 @@ export interface ToolsConfig {
   cargo_deny?: CargoDenyConfig;
 }
 
-export interface TrunkConfig {
+interface TrunkConfig {
   enabled: boolean;
   arguments: string;
   extra_args?: string[];
 }
 
-export interface ScheduleConfig {
+interface ScheduleConfig {
   cadence: Cadence;
   deep_scan?: boolean;
 }
 
-export interface IssuesConfig {
+/**
+ * The finding categories that get a GitHub issue (src/github/issue-categories.ts
+ * maps each tool's findings onto them). Defined here, in the leaf module, so the
+ * config type can name them without importing the issue layer.
+ */
+export const ISSUE_CATEGORIES = [
+  "security",
+  "secrets",
+  "vulnerable-deps",
+  "dead-code",
+  "duplicate-code",
+  "circular-imports",
+  "workflow-config",
+] as const;
+
+export type IssueCategory = (typeof ISSUE_CATEGORIES)[number];
+
+interface IssuesConfig {
   enabled: boolean;
   label: string;
   max_new_per_run: number;
   severity_threshold: Severity | "info";
   confidence_threshold: Confidence;
   close_resolved: boolean;
+  /** Finding categories that get an issue; defaults to every IssueCategory. */
+  categories?: IssueCategory[];
   assignees?: string[];
   project?: string | null;
 }
 
-export interface OutputConfig {
+interface OutputConfig {
   sarif: boolean;
   llm_json: boolean;
   artifact_retention_days: number;
 }
 
-export interface LlmConfig {
+interface LlmConfig {
   agent_hint: string;
   pr_branch_prefix: string;
 }
@@ -172,7 +191,7 @@ export interface LlmConfig {
  * Autofix command configuration for a single tool.
  * Can override built-in commands or define new ones.
  */
-export interface AutofixToolConfig {
+interface AutofixToolConfig {
   /** Command to run (e.g., "eslint", "ruff") */
   command: string;
   /** Arguments before file paths (e.g., ["--fix"]) */
@@ -187,19 +206,19 @@ export interface AutofixToolConfig {
  * Autofix configuration section.
  * Maps tool names to autofix commands, or false to disable.
  */
-export interface AutofixConfig {
+interface AutofixConfig {
   [tool: string]: Partial<AutofixToolConfig> | false;
 }
 
-export interface AuditLaneConfig {
+interface AuditLaneConfig {
   enabled?: boolean;
 }
 
-export interface AuditDuplicationLaneConfig extends AuditLaneConfig {
+interface AuditDuplicationLaneConfig extends AuditLaneConfig {
   min_lines?: number;
 }
 
-export interface AuditLanesConfig {
+interface AuditLanesConfig {
   size?: AuditLaneConfig;
   arrival?: AuditLaneConfig;
   deadcode?: AuditLaneConfig;
@@ -229,6 +248,13 @@ export interface AuditConfig {
    * "never": deliver via the data branch and living issue only.
    */
   data_pr?: "episodic" | "never";
+  /**
+   * Globs for files that are reachable by a mechanism no detector can
+   * see — convention-loaded plugins, hook directories, anything a
+   * program outside this repo loads. Declared entry points are exempt
+   * from orphan and dead-surface claims.
+   */
+  entry_points?: string[];
   lanes?: AuditLanesConfig;
 }
 
@@ -329,7 +355,7 @@ export interface SuggestedFix {
 }
 
 /** Known tool names with autocomplete support */
-export type KnownToolName =
+type KnownToolName =
   // JavaScript/TypeScript
   | "eslint"
   | "tsc"
@@ -393,7 +419,7 @@ export interface Finding {
 // LLM JSON Output Types (results.llm.json)
 // ============================================================================
 
-export interface RepoInfo {
+interface RepoInfo {
   owner: string;
   name: string;
   defaultBranch: string;
@@ -448,7 +474,7 @@ export interface LlmJsonOutput {
 // SARIF Types (subset of SARIF 2.1.0)
 // ============================================================================
 
-export interface SarifMessage {
+interface SarifMessage {
   text: string;
 }
 
@@ -469,7 +495,7 @@ interface SarifPhysicalLocation {
   region?: SarifRegion;
 }
 
-export interface SarifLocation {
+interface SarifLocation {
   physicalLocation: SarifPhysicalLocation;
 }
 
@@ -506,11 +532,11 @@ interface SarifToolDriver {
   rules?: SarifRule[];
 }
 
-export interface SarifTool {
+interface SarifTool {
   driver: SarifToolDriver;
 }
 
-export interface SarifInvocation {
+interface SarifInvocation {
   executionSuccessful: boolean;
   commandLine?: string;
   startTimeUtc?: string;
@@ -534,7 +560,7 @@ export interface SarifLog {
 // GitHub Issue Types
 // ============================================================================
 
-export interface IssueMetadata {
+interface IssueMetadata {
   fingerprint: string;
   lastSeenRun: number;
   consecutiveMisses: number;
@@ -576,7 +602,7 @@ export interface TscDiagnostic {
   message: string;
 }
 
-export interface JscpdClone {
+interface JscpdClone {
   format: string;
   lines: number;
   tokens: number;

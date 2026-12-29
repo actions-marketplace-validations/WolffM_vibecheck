@@ -19,6 +19,19 @@ import type { Finding } from "../core/types.js";
  * - python.lang.security.audit.exec-detected.exec-detected -> exec-detected
  * - javascript.lang.security.detect-child-process.detect-child-process -> detect-child-process
  */
+/**
+ * opengrep names a rule after the path of the config it came from, so a rule
+ * loaded from the runner's temp clone of opengrep-rules arrives as
+ * `home.hadoku-ci..hadoku.jit.slot0._work._temp.opengrep-rules.yaml.github-actions...`.
+ * The fingerprint includes the rule ID, so the same finding scanned on slot1
+ * would look new: closed as resolved and filed again. Keep only the part of
+ * the ID that names the rule.
+ */
+function stableOpengrepRuleId(checkId: string): string {
+  const at = checkId.indexOf("opengrep-rules.");
+  return at === -1 ? checkId : checkId.slice(at + "opengrep-rules.".length);
+}
+
 function shortenOpengrepRuleId(ruleId: string): string {
   const parts = ruleId.split(".");
 
@@ -53,6 +66,7 @@ interface OpengrepResult {
     };
     fix?: string;
     lines?: string;
+    metavars?: Record<string, { abstract_content?: string }>;
   };
 }
 
@@ -60,13 +74,41 @@ export interface OpengrepOutput {
   results: OpengrepResult[];
 }
 
+const UNPINNED_ACTION_RULE = "third-party-action-not-pinned-to-commit-sha";
+
 /**
- * Parse opengrep JSON output into Findings.
+ * The owner of the action a `uses:` match names (`owner/repo[/path]@ref`),
+ * lower-cased, or undefined when the match names no owner.
  */
-export function parseOpengrepOutput(output: OpengrepOutput): Finding[] {
-  return parseResults(output.results, (result) => {
+function actionOwner(result: OpengrepResult): string | undefined {
+  const uses =
+    result.extra.metavars?.$USES?.abstract_content ??
+    result.extra.lines?.match(/uses:\s*["']?([^\s"']+)/)?.[1];
+  return uses?.match(/^([A-Za-z0-9-]+)\/[^@\s]+@/)?.[1].toLowerCase();
+}
+
+/**
+ * The unpinned-action rule treats every owner but `actions/` and `github/` as
+ * a third party, so it flagged each fleet repo's own `WolffM/hadoku-actions/*@v1`
+ * (118 of 119 open findings on 2026-12-06, #662). An action of the scanned
+ * repo's own owner shares the workflow's trust boundary, and its moving tag is
+ * the deliberate release channel, so those matches are not findings.
+ */
+function isFirstPartyUnpinnedAction(result: OpengrepResult, repoOwner?: string): boolean {
+  if (!repoOwner || !result.check_id.endsWith(UNPINNED_ACTION_RULE)) return false;
+  return actionOwner(result) === repoOwner.toLowerCase();
+}
+
+/**
+ * Parse opengrep JSON output into Findings. `repoOwner` is the scanned repo's
+ * owner, whose own actions are not third-party.
+ */
+export function parseOpengrepOutput(output: OpengrepOutput, repoOwner?: string): Finding[] {
+  const results = output.results.filter((r) => !isFirstPartyUnpinnedAction(r, repoOwner));
+  return parseResults(results, (result) => {
     const hasAutofix = !!result.extra.fix;
-    const shortRuleId = shortenOpengrepRuleId(result.check_id);
+    const ruleId = stableOpengrepRuleId(result.check_id);
+    const shortRuleId = shortenOpengrepRuleId(ruleId);
     const metadata = result.extra.metadata || {};
 
     // Extract CWE labels from metadata
@@ -111,7 +153,7 @@ export function parseOpengrepOutput(output: OpengrepOutput): Finding[] {
     return createFinding({
       result,
       tool: "opengrep",
-      ruleId: result.check_id,
+      ruleId,
       title: `Opengrep: ${shortRuleId}`,
       message: result.extra.message,
       severity: mapOpengrepSeverity(result.extra.severity),

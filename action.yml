@@ -93,6 +93,13 @@ runs:
       shell: bash
       run: |
         cd ${{ github.action_path }}
+        # This install is also the scan's JS/TS tools: dependency-cruiser,
+        # jscpd, knip and typescript are exact pins in package.json, and the
+        # runners spawn these copies by absolute path (src/tools/bundled-tools.ts)
+        # and log each one's version. No global install: a second copy is
+        # what shadowed the pin (#592). A knip bump is a commit, proved on a
+        # runner by .github/workflows/workload-proof.yml (its native parser
+        # needs AVX2).
         pnpm install --frozen-lockfile
         # Put OUR bin dir on PATH. Every later step runs with cwd set to the
         # caller's workspace, so a bare `tsx` resolves against THEIR
@@ -152,8 +159,11 @@ runs:
           # already available → pipx → python3 -m pip (user, then PEP
           # 668) → ensurepip bootstrap. Each warning names the actual
           # gap so the lane's disclosure is diagnosable from the log.
-          if python3 -m vulture --version >/dev/null 2>&1 || command -v vulture >/dev/null 2>&1; then
-            echo "vulture already available"
+          # Already available counts only at the pin: any other vulture
+          # would run in its place (#592). The audit logs the version it runs.
+          VULTURE_HAS=$(vulture --version 2>/dev/null || python3 -m vulture --version 2>/dev/null || true)
+          if [ "$VULTURE_HAS" = "vulture 2.16" ]; then
+            echo "vulture 2.16 already available"
           elif command -v pipx >/dev/null 2>&1 && pipx install --force vulture==2.16 >/dev/null 2>&1; then
             echo "vulture installed via pipx"
           elif python3 -m pip --version >/dev/null 2>&1; then
@@ -168,7 +178,7 @@ runs:
           fi
           # Verify with what the audit will actually use (PATH or -m).
           { command -v vulture >/dev/null 2>&1 || python3 -m vulture --version >/dev/null 2>&1; } \
-            && echo "vulture OK" \
+            && echo "vulture OK: $(vulture --version 2>/dev/null || python3 -m vulture --version 2>/dev/null)" \
             || echo "::warning::vulture still unavailable to $(command -v python3) after install attempts"
         fi
 
@@ -370,14 +380,6 @@ runs:
           echo "Skipping Python-specific tools (no Python files detected)"
         fi
 
-    - name: Install JS/TS Analysis Tools
-      if: inputs.mode != 'audit'
-      shell: bash
-      run: |
-        # Install dependency-cruiser and knip globally for cross-repo analysis
-        # These tools work without config files (depcruise uses --no-config, knip auto-detects)
-        npm install -g dependency-cruiser knip
-
     - name: Configure NPM Authentication
       if: inputs.mode != 'audit' && inputs.vibecheck_github_package_token != ''
       shell: bash
@@ -553,9 +555,17 @@ runs:
 
     - name: Setup Rust (if needed)
       if: steps.detect-rust.outputs.has_rust == 'true'
-      uses: actions-rust-lang/setup-rust-toolchain@v1
+      uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
       with:
         components: clippy
+        # No rust-cache (#622). Its paths are the workspace-root target/ and
+        # the slot's CARGO_HOME registry, but clippy builds in each crate's own
+        # <dir>/target, and with no root lockfile the registry is pruned to
+        # nothing before the save: on 2026-12-07 every entry it held fleet-wide
+        # (vibecheck, bomberman, hopper) was a ~700 B tarball. Its key also
+        # hashes every toolchain on the runner, and its version the absolute
+        # slot paths, so even those empty entries missed across claws.
+        cache: false
 
     - name: Install Rust Analysis Tools
       if: steps.detect-rust.outputs.has_rust == 'true'
@@ -563,6 +573,22 @@ runs:
       run: |
         echo "Installing Rust analysis tools (cargo-audit, cargo-deny)..."
         cargo install cargo-audit cargo-deny --locked
+        # cargo install writes to the install root's bin, which nothing put on
+        # PATH. The claws' JIT slots set a per-slot CARGO_HOME and a shared
+        # CARGO_INSTALL_ROOT=~/.cargo, and setup-rust-toolchain adds a bin dir
+        # only when it installs rustup itself, which it does not there. So
+        # both runners saw "not installed, skipping" and reported 0 findings,
+        # and every Rust repo's dependency audit was silently off until
+        # 2026-12-14 (brave-quartet, bomberman; hadoku_site#804). Cargo's own
+        # precedence decides the root. GITHUB_PATH only reaches later steps,
+        # so the check below looks in the directory itself.
+        CARGO_BIN="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin"
+        echo "$CARGO_BIN" >> "$GITHUB_PATH"
+        for tool in cargo-audit cargo-deny; do
+          { command -v "$tool" >/dev/null 2>&1 || [ -x "$CARGO_BIN/$tool" ]; } \
+            && echo "$tool OK" \
+            || echo "::warning::$tool still unavailable after install; its findings will be skipped with disclosure"
+        done
 
     - name: Generate Cargo.lock files (for cargo-audit/deny)
       if: steps.detect-rust.outputs.has_rust == 'true'

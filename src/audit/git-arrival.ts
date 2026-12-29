@@ -10,7 +10,7 @@
 import { execFileSync } from "node:child_process";
 import { classifyRepoAge, type RepoAgeProfile } from "../core/repo-detect.js";
 
-export interface CommitFileChange {
+interface CommitFileChange {
   path: string;
   added: number;
   deleted: number;
@@ -101,7 +101,7 @@ function parseNumstatLine(line: string): CommitFileChange | null {
   };
 }
 
-export function parseGitLog(raw: string): CommitRecord[] {
+function parseGitLog(raw: string): CommitRecord[] {
   const commits: CommitRecord[] = [];
   for (const chunk of raw.split("\x1e")) {
     if (!chunk.trim()) continue;
